@@ -694,7 +694,7 @@
  * para o navegador da TV (LG, Chromium 87, processador fraco, cookies desligados): o desenho é
  * montado UMA vez e a cada resumo só trocam textos, alturas e atributos. O anel é desenhado pela
  * placa (WebGL, #3560, o módulo AnelTv acima); sem WebGL fica o anel SVG parado. Perfil "tv" (user agent de TV
- * ou `?tv`) com poucos pulsos de ambiente (#3490); perfil completo (PC) com vidro e mais pulsos.
+ * ou `?tv`) sem vidro fosco; perfil completo (PC) com vidro. O teto de pulsos é o mesmo nos dois.
  * ES5 e XMLHttpRequest, sem
  * dependência. A chave vem do caminho do link amigável (`/tv/<código>`, #3487) ou do fragmento
  * dos links antigos (`/tv#k=<chave>`) e vai no CORPO do POST ao BFF `/api/tv/resumo`; nada é
@@ -1382,8 +1382,13 @@
 
   function proximoCartao() {
     var c = filaDesenho.shift();
-    c[0](ultimoResumo[c[1]] || c[2]);
-    if (filaDesenho.length) window.requestAnimationFrame(proximoCartao);
+    // Cartão que estoura com dado inesperado não pode parar a fila: sem o finally,
+    // os cartões restantes ficavam na fila e nenhum resumo pedia quadro de novo.
+    try {
+      c[0]((ultimoResumo && ultimoResumo[c[1]]) || c[2]);
+    } finally {
+      if (filaDesenho.length) window.requestAnimationFrame(proximoCartao);
+    }
   }
 
   // ---------- ciclo ----------
