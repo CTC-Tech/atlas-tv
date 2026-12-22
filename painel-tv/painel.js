@@ -716,6 +716,7 @@
   // (no shader o pulso é só uniform: 60 fps na TV LG com 14). O anel SVG parado não tem pulso.
   var PULSOS_MIN = 3;
   var PULSOS_MAX = 14;
+  var PULSOS_REF = 20; // interações por minuto que já acendem o teto
 
   var Anel = window.AnelTv;
   var el = {};
@@ -1217,10 +1218,13 @@
     if (anelGl) anelGl.pulsos(n);
   }
 
-  // Mesmo teto nos dois perfis (o `tv` fica na assinatura para o teste do perfil).
+  // Mesmo teto nos dois perfis (o `tv` fica na assinatura para o teste do perfil). Escala
+  // logarítmica até PULSOS_REF interações por minuto: o volume normal do Atlas (poucas por
+  // minuto) já enche boa parte do anel; a conta linear antiga deixava o painel em 3 ou 4 pulsos.
   function quantosPulsos(porMinuto, tv) {
     void tv;
-    return Math.min(PULSOS_MAX, Math.max(PULSOS_MIN, Math.round(PULSOS_MIN + porMinuto / 8)));
+    var p = porMinuto > 0 ? Math.min(1, Math.log(1 + porMinuto) / Math.log(1 + PULSOS_REF)) : 0;
+    return Math.round(PULSOS_MIN + (PULSOS_MAX - PULSOS_MIN) * p);
   }
 
   // Balões (#3490), no visual da maquete: de tempos em tempos um balão aponta um ponto do anel
