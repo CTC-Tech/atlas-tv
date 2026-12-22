@@ -37,10 +37,21 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #06070c; col
 .c-ferramentas { left: 0; top: 628px; width: 470px; height: 400px; }
 .c-tempo { left: 486px; top: 628px; width: 296px; height: 400px; background: linear-gradient(160deg, #24308f, #121a5c); }
 
-/* carga */
-.barras { position: absolute; left: 22px; right: 22px; bottom: 18px; height: 110px; display: flex; align-items: flex-end; }
-.barras i { flex: 1; margin-right: 2px; height: 100%; background: #5b6ee8; border-radius: 2px 2px 0 0; transform-origin: 50% 100%; transform: scaleY(0.04); transition: transform 1.2s cubic-bezier(0.33, 0, 0.2, 1); }
-.barras i.agora { background: #fff; }
+/* carga: batimento. A caixa corta; a escala (o maior valor) é um scaleY só; a fileira tem 61
+   barras (a 1ª fora da vista, à esquerda) e desliza uma barra (340 / 60 px) a cada segundo.
+   Fileira e escala são camadas fixas (will-change sempre): nenhuma barra anima sozinha, e nada
+   cria nem destrói camada a cada segundo. Translate em px, nunca em %: o Chromium 87 da TV não
+   compõe na placa o que depende do tamanho da caixa. */
+.barras { position: absolute; left: 22px; right: 22px; bottom: 18px; height: 110px; overflow: hidden; }
+.escala { position: absolute; left: 0; top: 0; width: 100%; height: 100%; transform-origin: 50% 100%; transition: transform 1.2s cubic-bezier(0.33, 0, 0.2, 1); will-change: transform; }
+.escala.repor { transition: none; }
+.fileira { position: absolute; left: 0; top: 0; width: calc(100% * 61 / 60); height: 100%; display: flex; align-items: flex-end; transform: translateX(-5.667px); will-change: transform; }
+.fileira.bate-a { animation: bateA 0.6s cubic-bezier(0.33, 0, 0.2, 1) both; }
+.fileira.bate-b { animation: bateB 0.6s cubic-bezier(0.33, 0, 0.2, 1) both; }
+@keyframes bateA { from { transform: translateX(0); } to { transform: translateX(-5.667px); } }
+@keyframes bateB { from { transform: translateX(0); } to { transform: translateX(-5.667px); } }
+.fileira i { flex: 1; margin-right: 2px; height: 100%; background: #5b6ee8; border-radius: 2px 2px 0 0; transform-origin: 50% 100%; transform: scaleY(0.04); }
+.fileira i.agora { background: #fff; }
 
 /* modelos e spaces */
 .medidor, .rosca { position: absolute; left: 22px; top: 46px; }
@@ -75,8 +86,10 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #06070c; col
 .l-paginas:before, .lp { background: #c9ceff; stroke: #c9ceff; }
 .l-agentes:before, .la { background: #3ee6d1; stroke: #3ee6d1; }
 .c-tokens .canto { top: 54px; }
-.linhas { position: absolute; left: 22px; bottom: 18px; }
-.linhas polyline { fill: none; stroke-width: 2.2; background: none; }
+.linhas { position: absolute; left: 22px; bottom: 18px; width: 340px; height: 96px; overflow: hidden; }
+.linhas path { fill: none; stroke-width: 2.2; background: none; }
+.corrida { position: absolute; left: 0; top: 0; animation: correr 30s linear infinite; will-change: transform; }
+@keyframes correr { to { transform: translateX(-340px); } } /* metade do SVG, em px (ver carga) */
 
 /* assuntos de hoje: uma barra por assunto, do maior ao menor */
 .lista-assuntos { margin-top: 10px; }
@@ -132,3 +145,6 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #06070c; col
 
 /* `?diag`: fps, pior quadro e tamanho do canvas, num canto (painel.js, ligarDiag). */
 #diag { position: fixed; right: 8px; top: 8px; z-index: 9; padding: 4px 8px; background: rgba(0, 0, 0, 0.75); color: #5ee3a1; font: 14px/1.3 Consolas, monospace; }
+
+/* Vídeo mudo que mantém a TV acordada quando não há Wake Lock (painel.js, videoAcordado). */
+.acordada { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0.01; pointer-events: none; }

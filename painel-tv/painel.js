@@ -726,7 +726,16 @@
   var compsEspinhos = [];
   var pulsosVivos = -1;
   var perfilTv = false;
-  var barrasCarga = [];
+  // Carga em batimento: a fila guarda os segundos do resumo que ainda vão entrar (um por
+  // segundo, um ciclo de resumo atrás); mais que CARGA_FILA_MAX pendentes é salto e repõe.
+  // `cargaParcial`: a barra da ponta é o segundo corrente do salto, ainda pela metade.
+  var CARGA_FILA_MAX = 20;
+  var cargaFila = [];
+  var cargaSerie = [];
+  var cargaSeg = NaN;
+  var cargaParcial = false;
+  var cargaBase = 1;
+  var cargaBate = false;
   var falhas = 0;
   var temporizador = null;
   var inicio = new Date().getTime();
@@ -877,11 +886,15 @@
     }
   }
 
+  // Carga como batimento (maquete): 61 barras numa fileira que desliza por transform; a 1ª fica
+  // fora da vista, à esquerda. A escala (maior valor) é um `scaleY` só, na caixa de fora.
   function montarCarga(pai) {
     var c = cartao(pai, "c-carga", "Carga", "Últimos 60 s");
     el.porMinuto = no("div", "canto", c);
-    var barras = no("div", "barras", c);
-    for (var i = 0; i < 60; i++) barrasCarga.push(no("i", i === 59 ? "agora" : "", barras));
+    el.escalaCarga = no("div", "escala", no("div", "barras", c));
+    el.fileira = no("div", "fileira", el.escalaCarga);
+    for (var i = 0; i <= 60; i++) no("i", i === 60 ? "agora" : "", el.fileira);
+    setInterval(baterCarga, 1000);
   }
 
   // Assuntos de hoje (#2724): o que o Atlas fez, por assunto de negócio, numa barra por assunto
@@ -951,23 +964,35 @@
     no("span", "l-paginas", leg, "Páginas");
     no("span", "l-agentes", leg, "Agentes");
     el.tokensMin = no("div", "canto", c);
-    // Meio cartão desde o card Assuntos (#2724): o desenho segue em 740 de largura e o SVG o
-    // estreita para 340 (traço sem distorção por `vector-effect`).
+    // Como na maquete: o SVG tem o dobro da caixa (2 × 740 de desenho em 2 × 340 px, traço sem
+    // distorção por `vector-effect`), cada linha vai duas vezes, a 2ª em `translate(740 0)`, e o
+    // CSS (`.corrida`) o corre até -50% sem parar. Só o transform anima; o `d` muda no resumo.
     var g = svg(
       "svg",
       {
-        class: "linhas",
-        viewBox: "0 0 740 96",
-        width: 340,
+        class: "corrida",
+        viewBox: "0 0 1480 96",
+        width: 680,
         height: 96,
         preserveAspectRatio: "none",
       },
-      c,
+      no("div", "linhas", c),
     );
-    var traco = "non-scaling-stroke";
-    el.linhaConversa = svg("polyline", { class: "lc", "vector-effect": traco }, g);
-    el.linhaPaginas = svg("polyline", { class: "lp", "vector-effect": traco }, g);
-    el.linhaAgentes = svg("polyline", { class: "la", "vector-effect": traco }, g);
+    el.linhasTokens = [];
+    var series = [
+      ["conversa", "lc"],
+      ["paginas", "lp"],
+      ["agentes", "la"],
+    ];
+    for (var i = 0; i < series.length; i++) {
+      var par = [];
+      for (var k = 0; k < 2; k++) {
+        var p = svg("path", { class: series[i][1], "vector-effect": "non-scaling-stroke" }, g);
+        if (k) p.setAttribute("transform", "translate(740 0)");
+        par.push(p);
+      }
+      el.linhasTokens.push({ campo: series[i][0], par: par });
+    }
   }
 
   function montarFerramentas(pai) {
@@ -1010,7 +1035,6 @@
     el.contador = no("div", "contador", centro, "—");
     el.estado = no("div", "estado", tela);
     var grade = no("div", "cartoes", tela);
-    montarCarga(grade);
     montarAssuntos(grade);
     montarModelos(grade);
     montarTelemetria(grade);
@@ -1018,6 +1042,10 @@
     montarTokens(grade);
     montarFerramentas(grade);
     montarTempo(grade);
+    // A Carga por último no DOM (os cartões têm posição fixa): enquanto a batida anima, o
+    // Chromium 87 supõe que ela cobre o que se pinta depois e promove e rebaixa camadas a cada
+    // segundo, repintando a tela inteira (medido: 250 ms de pintura em 10 s contra 15 ms assim).
+    montarCarga(grade);
     el.aviso = no("div", "aviso", raiz);
     el.avisoTitulo = no("h1", "", el.aviso);
     el.avisoTexto = no("p", "", el.aviso);
@@ -1039,20 +1067,95 @@
     }
   }
 
+  // Instante em ms de um ISO da API (até 6 casas na fração; o Date.parse do ES5 quer 3).
+  function instante(iso) {
+    return Date.parse(String(iso).replace(/(\.\d{3})\d+/, "$1"));
+  }
+
+  function alturaCarga(v) {
+    return "scaleY(" + Math.max(0.04, v / cargaBase).toFixed(3) + ")";
+  }
+
+  // Quantos segundos a série andou entre dois resumos. O `gerado_em` truncado ao segundo é só o
+  // palpite: o Python o carimba depois da consulta e a série anda pelo segundo do banco, então
+  // ele erra por 1 quando a consulta cruza a virada do segundo. Vale o deslocamento, de palpite-1
+  // a palpite+1, em que os segundos completos das duas séries batem; no empate, o palpite.
+  function deslocamento(velha, nova, palpite) {
+    var melhor = palpite;
+    var erros = -1;
+    for (var d = Math.max(0, palpite - 1); d <= palpite + 1 && d < 60; d++) {
+      var e = 0;
+      for (var i = 0; i + d < 59; i++) if (nova[i] !== velha[i + d]) e++;
+      if (erros < 0 || e < erros || (e === erros && d === palpite)) {
+        erros = e;
+        melhor = d;
+      }
+    }
+    return melhor;
+  }
+
+  // O resumo não redesenha as barras: os segundos novos entram na fila e o relógio os toca um
+  // por segundo. Na fila só entra segundo completo: o último da série é o corrente, pela metade
+  // (o SQL conta a partir de `agora_s`). Primeiro resumo, relógio para trás ou fila grande demais
+  // (aba voltou, resumo atrasado) é salto: repõe as 60 de uma vez, sem animação.
   function atualizarCarga(carga) {
     texto(el.porMinuto, milhar(carga.por_minuto) + " por min");
     var serie = carga.por_segundo || [];
+    var ult = [];
     var max = 1;
-    for (var i = 0; i < serie.length; i++) if (serie[i] > max) max = serie[i];
-    for (var b = 0; b < 60; b++) {
-      var v = serie[serie.length - 60 + b] || 0;
-      // `scaleY` a partir da base, não `height`: a transição fica na GPU, leve também na TV.
-      barrasCarga[b].style.transform = "scaleY(" + Math.max(0.04, v / max).toFixed(3) + ")";
+    for (var i = 0; i < 60; i++) {
+      ult.push(serie[serie.length - 60 + i] || 0);
+      if (ult[i] > max) max = ult[i];
     }
+    var seg = Math.floor(instante(ultimoResumo && ultimoResumo.gerado_em) / 1000);
+    var d = seg - cargaSeg;
+    if (d >= 0 && d <= CARGA_FILA_MAX) d = deslocamento(cargaSerie, ult, d);
+    var pend = cargaFila.length + d - (cargaParcial ? 1 : 0);
+    if (!(d >= 0 && pend <= CARGA_FILA_MAX)) reporCarga(ult, max);
+    else {
+      // A barra da ponta veio pela metade no salto: o resumo seguinte a traz completa.
+      if (cargaParcial) el.fileira.lastChild.style.transform = alturaCarga(ult[59 - d]);
+      cargaParcial = cargaParcial && !d;
+      cargaFila = ult.slice(59 - pend, 59);
+      if (d) {
+        el.escalaCarga.className = "escala";
+        el.escalaCarga.style.transform = "scaleY(" + (cargaBase / max).toFixed(3) + ")";
+      }
+    }
+    cargaSeg = seg;
+    cargaSerie = ult;
     compsEspinhos = Anel.comprimentos(serie);
     if (anelGl) anelGl.espinhos(compsEspinhos);
     else escalarEspinhos();
     atualizarPulsos(carga.por_minuto || 0);
+  }
+
+  // Salto: as 60 alturas do resumo de uma vez, a fileira parada e a escala sem transição.
+  function reporCarga(ult, max) {
+    cargaFila = [];
+    cargaParcial = true;
+    cargaBase = max;
+    el.escalaCarga.className = "escala repor";
+    el.escalaCarga.style.transform = "scaleY(1)";
+    el.fileira.className = "fileira";
+    var b = el.fileira.children;
+    for (var i = 0; i <= 60; i++) {
+      b[i].style.transform = alturaCarga(i ? ult[i - 1] : 0);
+      b[i].className = i === 60 ? "agora" : "";
+    }
+  }
+
+  // Batida (1 s): a barra mais velha (fora da vista) vira a nova na ponta direita e a fileira
+  // desliza uma barra. Um nó movido e duas classes; a animação recomeça alternando o nome.
+  function baterCarga() {
+    if (!cargaFila.length) return;
+    var b = el.fileira.firstChild;
+    el.fileira.lastChild.className = "";
+    el.fileira.appendChild(b);
+    b.style.transform = alturaCarga(cargaFila.shift());
+    b.className = "agora";
+    cargaBate = !cargaBate;
+    el.fileira.className = cargaBate ? "fileira bate-a" : "fileira bate-b";
   }
 
   function atualizarAssuntos(assuntos) {
@@ -1144,23 +1247,27 @@
   function atualizarTokens(tokens) {
     texto(el.tokensMin, compacto(tokens.por_minuto) + " /min");
     var serie = tokens.serie || [];
+    var n = serie.length < 2 ? 0 : serie.length;
     var max = 1;
-    for (var i = 0; i < serie.length; i++) {
+    for (var i = 0; i < n; i++) {
       max = Math.max(max, serie[i].conversa, serie[i].paginas, serie[i].agentes);
     }
-    function pontos(campo) {
-      if (serie.length < 2) return "";
-      var p = [];
-      for (var k = 0; k < serie.length; k++) {
-        var x = (k / (serie.length - 1)) * 740;
-        var y = 92 - (serie[k][campo] / max) * 86;
-        p.push(x.toFixed(1) + "," + y.toFixed(1));
+    // Uma volta de 740 com cada minuto num lugar fixo (minuto do relógio mod N): o minuto novo
+    // toma o lugar do mais velho e o resto do desenho não pula. O ponto final (x = 740) repete o
+    // do começo: o fim da 1ª cópia encosta no começo da 2ª, e a emenda não aparece.
+    var giro = n ? Math.round(instante(serie[0].minuto) / 60000) % n || 0 : 0;
+    for (var s = 0; s < el.linhasTokens.length; s++) {
+      var linha = el.linhasTokens[s];
+      var y = [];
+      for (var k = 0; k < n; k++) y[(k + giro) % n] = 92 - (serie[k][linha.campo] / max) * 86;
+      var d = "";
+      for (var j = 0; n && j <= n; j++) {
+        d += (j ? " L" : "M") + ((j / n) * 740).toFixed(1) + " " + y[j % n].toFixed(1);
       }
-      return p.join(" ");
+      for (var c = 0; c < 2; c++) {
+        if (linha.par[c].getAttribute("d") !== d) linha.par[c].setAttribute("d", d);
+      }
     }
-    el.linhaConversa.setAttribute("points", pontos("conversa"));
-    el.linhaPaginas.setAttribute("points", pontos("paginas"));
-    el.linhaAgentes.setAttribute("points", pontos("agentes"));
   }
 
   function atualizarFerramentas(lista) {
@@ -1357,9 +1464,11 @@
     if (anelGl) anelGl.evento(cor, ang);
   }
 
-  // Um cartão por quadro: o resumo inteiro num quadro só travava a TV (estilo, camadas e pintura
-  // de 60 a 100 ms a cada 7 s). Resumo novo no meio troca a fila do que falta.
+  // Um cartão a cada ESPACO_CARTAO_MS, espalhados pelo ciclo do resumo (~7 s): o resumo inteiro
+  // num quadro travava a TV, e mesmo um por quadro deixava os rasters em quadros seguidos (soluço
+  // de 67 a 83 ms a cada resumo, medido na TV). Resumo novo no meio troca a fila do que falta.
   // [atualização, campo do resumo, valor sem o campo], na ordem em que se desenham.
+  var ESPACO_CARTAO_MS = 550;
   var CARTOES = [
     [atualizarContador, "interacoes_hoje", 0],
     [atualizarCarga, "carga", { por_minuto: 0, por_segundo: [] }],
@@ -1372,6 +1481,9 @@
     [atualizarTempo, "tempo_resposta", { faixas: [] }],
   ];
   var filaDesenho = [];
+  var ultimoCartao = -Infinity;
+  var lento = ["", -1]; // `?diag`: o cartão mais lento da rodada em curso [nome, ms]
+  var diagLento = "";
 
   function atualizarContador(n) {
     texto(el.contador, milhar(n));
@@ -1379,20 +1491,40 @@
   }
 
   function desenhar(r) {
+    if (diagResumo) diagResumo();
     ultimoResumo = r;
     if (!filaDesenho.length) window.requestAnimationFrame(proximoCartao);
     filaDesenho = CARTOES.slice();
   }
 
-  function proximoCartao() {
+  // Laço de rAF só enquanto há fila; cada quadro antes do espaço só pede o seguinte.
+  function proximoCartao(agora) {
+    if (agora - ultimoCartao < ESPACO_CARTAO_MS) {
+      window.requestAnimationFrame(proximoCartao);
+      return;
+    }
+    ultimoCartao = agora;
     var c = filaDesenho.shift();
+    var t0 = diagResumo ? performance.now() : 0;
     // Cartão que estoura com dado inesperado não pode parar a fila: sem o finally,
     // os cartões restantes ficavam na fila e nenhum resumo pedia quadro de novo.
     try {
       c[0]((ultimoResumo && ultimoResumo[c[1]]) || c[2]);
     } finally {
+      if (diagResumo) medirCartao(c[1], performance.now() - t0);
       if (filaDesenho.length) window.requestAnimationFrame(proximoCartao);
     }
+  }
+
+  // `?diag`: guarda o cartão mais lento e, quando a fila acaba, o publica como "lento: …".
+  function medirCartao(nome, ms) {
+    if (ms > lento[1]) {
+      lento[0] = nome;
+      lento[1] = ms;
+    }
+    if (filaDesenho.length) return;
+    diagLento = "lento: " + lento[0] + " " + Math.round(lento[1]) + " ms";
+    lento[1] = -1;
   }
 
   // ---------- ciclo ----------
@@ -1495,7 +1627,65 @@
     if (anelGl) anelGl.escala(k);
   }
 
-  // `?diag`: fps (média de 1 s), pior quadro, canvas e tela, num canto. Sem `?diag` nada disso existe.
+  // ---------- tela acordada (só no perfil TV: no PC não muda nada) ----------
+  // A TV hibernava com o painel aberto. Wake Lock da tela (Chrome 84+, só em https); o lock cai
+  // quando a página some, e se pede de novo quando ela volta a ficar visível. Sem a API, ou com a
+  // recusa: um vídeo mudo de 16×16 em loop (webm de 557 bytes, como o NoSleep.js). A rota /tv do
+  // Atlas não deixa tocar vídeo (a CSP não tem `media-src`): lá o plano B fica "sem trava".
+  var VIDEO_ACORDADO =
+    "data:video/webm;base64,GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAH9EU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHYTbuMU6uEElTDZ1OsggEeTbuMU6uEHFO7a1OsggHn7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1MYXZmNjAuMTYuMTAwV0GNTGF2ZjYwLjE2LjEwMESJiECfQAAAAAAAFlSua8GuAQAAAAAAADjXgQFzxYjf3PpwgF5URZyBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhDuaygDgibCBELqBEJqBAhJUw2f8c3OgY8CAZ8iaRaOHRU5DT0RFUkSHjUxhdmY2MC4xNi4xMDBzc9ZjwItjxYjf3PpwgF5URWfIoUWjh0VOQ09ERVJEh5RMYXZjNjAuMzEuMTAyIGxpYnZweGfIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDIuMDAwMDAwMDAwAB9DtnXD54EAo6OBAACAEAIAnQEqEAAQAABHCIWFiJmEiAICAAwNYAD+/6tQgKOZgQPoALEBAAEQEAAYADA/9AwAAAD+/6tQgBxTu2uRu4+zgQC3iveBAfGCAZ/wgQM=";
+  var telaTrava = "sem trava";
+
+  function manterAcordada() {
+    if (telaTrava === "wakelock ativo") return;
+    var wl = navigator.wakeLock;
+    var pedido = null;
+    try {
+      pedido = wl && wl.request("screen");
+    } catch (e) {
+      pedido = null;
+    }
+    if (!pedido || !pedido.then) return videoAcordado();
+    pedido.then(function (lock) {
+      telaTrava = "wakelock ativo";
+      if (el.video) el.video.pause();
+      lock.addEventListener("release", function () {
+        telaTrava = "sem trava";
+      });
+    }, videoAcordado);
+  }
+
+  function videoAcordado() {
+    if (!el.video) {
+      el.video = no("video", "acordada", document.body);
+      el.video.muted = true;
+      el.video.loop = true;
+      el.video.setAttribute("muted", "");
+      el.video.setAttribute("playsinline", "");
+      el.video.src = VIDEO_ACORDADO;
+    }
+    var tocando = null;
+    try {
+      tocando = el.video.play();
+    } catch (e) {
+      tocando = null;
+    }
+    if (!tocando || !tocando.then) return;
+    tocando.then(
+      function () {
+        telaTrava = "vídeo";
+      },
+      function () {
+        telaTrava = "sem trava";
+      },
+    );
+  }
+
+  // `?diag`: fps (média de 1 s), pior quadro, canvas, tela e a trava da tela, num canto; e o pior
+  // quadro de cada um dos últimos 6 resumos (da chegada de um até a do seguinte), para ver na TV,
+  // sem vídeo, se a atualização ainda trava. Sem `?diag` nada disso existe.
+  var diagResumo = null;
+
   function ligarDiag() {
     var d = no("div", "", document.body);
     d.id = "diag";
@@ -1503,21 +1693,33 @@
     var ultimo = 0;
     var quadros = 0;
     var pior = 0;
+    var piorResumo = -1; // -1: antes do primeiro resumo (a carga da página não conta)
+    var porResumo = [];
+    diagResumo = function () {
+      if (piorResumo >= 0) porResumo.push(Math.round(piorResumo));
+      if (porResumo.length > 6) porResumo.shift();
+      piorResumo = 0;
+    };
     function laco(agora) {
       if (ultimo) {
         quadros++;
         pior = Math.max(pior, agora - ultimo);
+        if (piorResumo >= 0) piorResumo = Math.max(piorResumo, agora - ultimo);
       } else inicio = agora;
       ultimo = agora;
       if (agora - inicio >= 1000) {
         var gl = el.anelGl && el.anelGl.parentNode ? el.anelGl : null;
         var tela = window.innerWidth + "×" + window.innerHeight;
-        d.textContent = [
+        var linha = [
           Math.round((quadros * 1000) / (agora - inicio)) + " fps",
           "pior " + Math.round(pior) + " ms",
           "canvas " + (gl ? gl.width + "×" + gl.height : "SVG"),
           tela + " @" + (window.devicePixelRatio || 1),
-        ].join(" · ");
+          "tela: " + telaTrava,
+        ];
+        if (porResumo.length) linha.push("por resumo: " + porResumo.join(" · "));
+        if (diagLento) linha.push(diagLento);
+        d.textContent = linha.join(" · ");
         inicio = agora;
         quadros = 0;
         pior = 0;
@@ -1532,6 +1734,12 @@
     encaixar();
     window.addEventListener("resize", encaixar);
     if (/[?&]diag\b/.test(location.search)) ligarDiag();
+    if (perfilTv) {
+      manterAcordada();
+      document.addEventListener("visibilitychange", function () {
+        if (document.visibilityState === "visible") manterAcordada();
+      });
+    }
     window.addEventListener("hashchange", function () {
       falhas = 0;
       buscar();
@@ -1552,6 +1760,9 @@
     opcoesDeBalao: opcoesDeBalao,
     tipoDoBalao: function (tipo) {
       return TIPO_DO_BALAO[tipo];
+    },
+    telaTrava: function () {
+      return telaTrava;
     },
   };
 
